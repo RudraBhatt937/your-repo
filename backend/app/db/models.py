@@ -203,10 +203,16 @@ class WebhookDeadLetter(Base):
     last_replay_at = Column(DateTime(timezone=True), nullable=True)
     replay_count = Column(Integer, nullable=False, default=0)
     auto_replay = Column(Boolean, nullable=False, default=False)
+    # Scheduled auto-replay fields
+    auto_replay_enabled = Column(Boolean, nullable=False, default=False)
+    auto_replay_scheduled_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    auto_replay_max_attempts = Column(Integer, nullable=False, default=3)
+    auto_replay_delay_seconds = Column(Integer, nullable=False, default=300)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
         Index('idx_webhook_dead_letters_created_at', 'created_at'),
+        Index('idx_webhook_dead_letters_autoreplay_scheduled', 'auto_replay_enabled', 'auto_replay_scheduled_at'),
     )
 
 

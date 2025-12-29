@@ -1511,3 +1511,217 @@ async def delete_webhook_deadletter(org_id: int, dl_id: int, db: AsyncSession = 
     await db.delete(row)
     await db.commit()
     return None
+
+
+# ======================== Auto-Replay Scheduling Endpoints ========================
+
+class AutoReplayConfig(BaseModel):
+    """Configuration for automatic replay scheduling."""
+    delay_seconds: int = 300  # Default 5 minutes
+    max_attempts: int = 3
+
+
+class AutoReplayResponse(BaseModel):
+    """Response for auto-replay operations."""
+    id: int
+    auto_replay_enabled: bool
+    auto_replay_scheduled_at: datetime | None
+    auto_replay_max_attempts: int
+    auto_replay_delay_seconds: int
+    replay_count: int
+    last_replay_at: datetime | None
+    message: str | None = None
+
+    class Config:
+        from_attributes = True
+
+
+@router.post("/{org_id}/webhook-deadletters/{dl_id}/schedule-autoreplay", response_model=AutoReplayResponse)
+async def schedule_autoreplay(
+    org_id: int,
+    dl_id: int,
+    config: AutoReplayConfig = Body(...),
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    Schedule automatic replay for a webhook dead letter.
+
+    Args:
+        org_id: Organization ID
+        dl_id: Dead letter ID
+        config: Auto-replay configuration (delay_seconds, max_attempts)
+
+    Returns:
+        Updated dead letter with scheduling info
+    """
+    from app.db.models import WebhookDeadLetter
+    from app.services.autoreplay_scheduler import AutoReplayScheduler
+
+    res = await db.execute(select(WebhookDeadLetter).where(
+        WebhookDeadLetter.id == dl_id,
+        WebhookDeadLetter.org_id == org_id
+    ))
+    dead_letter = res.scalar_one_or_none()
+
+    if not dead_letter:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dead letter not found")
+
+    # Validate config
+    if config.delay_seconds < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="delay_seconds must be >= 0"
+        )
+    if config.max_attempts < 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="max_attempts must be >= 1"
+        )
+
+    # Schedule the autoreplay
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    scheduled_at = now + timedelta(seconds=config.delay_seconds)
+
+    dead_letter.auto_replay_enabled = True
+    dead_letter.auto_replay_scheduled_at = scheduled_at
+    dead_letter.auto_replay_max_attempts = config.max_attempts
+    dead_letter.auto_replay_delay_seconds = config.delay_seconds
+
+    db.add(dead_letter)
+    await db.commit()
+    await db.refresh(dead_letter)
+
+    logger.info(
+        f"Scheduled auto-replay for dead letter {dl_id} in {config.delay_seconds}s "
+        f"with max {config.max_attempts} attempts",
+        extra={
+            "org_id": org_id,
+            "dead_letter_id": dl_id,
+            "scheduled_at": scheduled_at,
+        }
+    )
+
+    return AutoReplayResponse(
+        **dead_letter.__dict__,
+        message=f"Auto-replay scheduled for {config.delay_seconds}s from now"
+    )
+
+
+@router.delete("/{org_id}/webhook-deadletters/{dl_id}/cancel-autoreplay", status_code=status.HTTP_200_OK)
+async def cancel_autoreplay(
+    org_id: int,
+    dl_id: int,
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    Cancel scheduled automatic replay for a webhook dead letter.
+
+    Args:
+        org_id: Organization ID
+        dl_id: Dead letter ID
+
+    Returns:
+        Updated dead letter with scheduling info
+    """
+    from app.db.models import WebhookDeadLetter
+
+    res = await db.execute(select(WebhookDeadLetter).where(
+        WebhookDeadLetter.id == dl_id,
+        WebhookDeadLetter.org_id == org_id
+    ))
+    dead_letter = res.scalar_one_or_none()
+
+    if not dead_letter:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dead letter not found")
+
+    dead_letter.auto_replay_enabled = False
+    dead_letter.auto_replay_scheduled_at = None
+
+    db.add(dead_letter)
+    await db.commit()
+    await db.refresh(dead_letter)
+
+    logger.info(
+        f"Cancelled auto-replay for dead letter {dl_id}",
+        extra={"org_id": org_id, "dead_letter_id": dl_id}
+    )
+
+    return AutoReplayResponse(**dead_letter.__dict__)
+
+
+@router.post("/{org_id}/webhook-deadletters/bulk-schedule-autoreplay", response_model=dict)
+async def bulk_schedule_autoreplay(
+    org_id: int,
+    dead_letter_ids: list[int] = Body(..., embed=True),
+    config: AutoReplayConfig = Body(..., embed=False),
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    Schedule automatic replay for multiple webhook dead letters.
+
+    Args:
+        org_id: Organization ID
+        dead_letter_ids: List of dead letter IDs
+        config: Auto-replay configuration
+
+    Returns:
+        Number of dead letters scheduled
+    """
+    from app.db.models import WebhookDeadLetter
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import and_
+
+    if not dead_letter_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="dead_letter_ids list cannot be empty"
+        )
+
+    if config.delay_seconds < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="delay_seconds must be >= 0"
+        )
+    if config.max_attempts < 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="max_attempts must be >= 1"
+        )
+
+    now = datetime.now(timezone.utc)
+    scheduled_at = now + timedelta(seconds=config.delay_seconds)
+
+    from sqlalchemy import update
+    stmt = update(WebhookDeadLetter).where(
+        and_(
+            WebhookDeadLetter.id.in_(dead_letter_ids),
+            WebhookDeadLetter.org_id == org_id
+        )
+    ).values(
+        auto_replay_enabled=True,
+        auto_replay_scheduled_at=scheduled_at,
+        auto_replay_max_attempts=config.max_attempts,
+        auto_replay_delay_seconds=config.delay_seconds,
+    )
+
+    result = await db.execute(stmt)
+    await db.commit()
+
+    logger.info(
+        f"Bulk scheduled auto-replay for {result.rowcount} dead letters",
+        extra={
+            "org_id": org_id,
+            "count": result.rowcount,
+            "scheduled_at": scheduled_at,
+        }
+    )
+
+    return {
+        "scheduled_count": result.rowcount,
+        "delay_seconds": config.delay_seconds,
+        "max_attempts": config.max_attempts,
+    }
