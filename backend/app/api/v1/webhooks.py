@@ -1725,3 +1725,388 @@ async def bulk_schedule_autoreplay(
         "delay_seconds": config.delay_seconds,
         "max_attempts": config.max_attempts,
     }
+
+
+# ======================== Bulk DLQ Actions Endpoints ========================
+
+class BulkDLQActionRequest(BaseModel):
+    """Request body for bulk DLQ actions."""
+    action: str  # 'replay', 'delete', or 'export'
+    dead_letter_ids: list[int]
+    reason: str | None = None  # Optional reason for the action
+    params: dict | None = None  # Optional parameters (e.g., export format)
+
+    class Config:
+        from_attributes = True
+
+
+class BulkDLQJobResponse(BaseModel):
+    """Response with created bulk job details."""
+    job_id: int
+    org_id: int
+    action: str
+    status: str
+    total_items: int
+    created_at: datetime
+    message: str
+
+    class Config:
+        from_attributes = True
+
+
+class BulkDLQJobStatusResponse(BaseModel):
+    """Response with bulk job progress."""
+    job_id: int
+    org_id: int
+    action: str
+    status: str
+    total_items: int
+    processed_items: int
+    succeeded_items: int
+    failed_items: int
+    progress_percent: float
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    cancel_requested: bool
+    pause_requested: bool
+
+    class Config:
+        from_attributes = True
+
+
+@router.post("/{org_id}/bulk-dlq-actions", response_model=BulkDLQJobResponse, status_code=status.HTTP_202_ACCEPTED)
+async def create_bulk_dlq_action(
+    org_id: int,
+    request: BulkDLQActionRequest,
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+    current_user=Depends(get_current_user),
+):
+    """
+    Create a bulk DLQ action job (replay, delete, or export).
+
+    Args:
+        org_id: Organization ID
+        request: Action request with action type, dead letter IDs, and optional parameters
+
+    Returns:
+        Created bulk job with ID and status (202 Accepted for async processing)
+    """
+    from app.db.models import BulkDLQJob, WebhookDeadLetter
+    from sqlalchemy import and_
+
+    # Validate action type
+    if request.action not in ["replay", "delete", "export"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="action must be one of: 'replay', 'delete', 'export'"
+        )
+
+    # Validate dead letter IDs not empty
+    if not request.dead_letter_ids or len(request.dead_letter_ids) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="dead_letter_ids list cannot be empty"
+        )
+
+    # Verify all dead letters belong to this org
+    result = await db.execute(
+        select(WebhookDeadLetter).where(
+            and_(
+                WebhookDeadLetter.id.in_(request.dead_letter_ids),
+                WebhookDeadLetter.org_id == org_id
+            )
+        )
+    )
+    found_ids = {dl.id for dl in result.scalars().all()}
+
+    if len(found_ids) != len(set(request.dead_letter_ids)):
+        missing_ids = set(request.dead_letter_ids) - found_ids
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Some dead letters not found or don't belong to this org: {missing_ids}"
+        )
+
+    # Create bulk job
+    job = BulkDLQJob(
+        org_id=org_id,
+        created_by=current_user.id if hasattr(current_user, 'id') else None,
+        action=request.action,
+        params=request.params or {},
+        status="pending",
+        total_items=len(request.dead_letter_ids),
+    )
+
+    db.add(job)
+    await db.flush()
+
+    # Create job items
+    from app.db.models import BulkDLQJobItem
+
+    for dl_id in request.dead_letter_ids:
+        item = BulkDLQJobItem(
+            job_id=job.id,
+            dead_letter_id=dl_id,
+            status="pending"
+        )
+        db.add(item)
+
+    await db.commit()
+    await db.refresh(job)
+
+    logger.info(
+        f"Created {request.action} bulk job {job.id} for org {org_id} with {len(request.dead_letter_ids)} items",
+        extra={
+            "org_id": org_id,
+            "job_id": job.id,
+            "action": request.action,
+            "count": len(request.dead_letter_ids),
+            "user_id": current_user.id if hasattr(current_user, 'id') else None,
+        }
+    )
+
+    return BulkDLQJobResponse(
+        job_id=job.id,
+        org_id=job.org_id,
+        action=job.action,
+        status=job.status,
+        total_items=job.total_items,
+        created_at=job.created_at,
+        message=f"Bulk {request.action} job created with {len(request.dead_letter_ids)} items"
+    )
+
+
+@router.get("/{org_id}/bulk-dlq-actions/{job_id}", response_model=BulkDLQJobStatusResponse)
+async def get_bulk_dlq_job_status(
+    org_id: int,
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    Get status of a bulk DLQ action job.
+
+    Args:
+        org_id: Organization ID
+        job_id: Bulk job ID
+
+    Returns:
+        Job status with progress metrics
+    """
+    from app.db.models import BulkDLQJob
+
+    result = await db.execute(
+        select(BulkDLQJob).where(
+            BulkDLQJob.id == job_id,
+            BulkDLQJob.org_id == org_id
+        )
+    )
+    job = result.scalar_one_or_none()
+
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bulk job not found"
+        )
+
+    # Calculate progress percentage
+    progress = 0.0
+    if job.total_items > 0:
+        progress = (job.processed_items / job.total_items) * 100
+
+    return BulkDLQJobStatusResponse(
+        job_id=job.id,
+        org_id=job.org_id,
+        action=job.action,
+        status=job.status,
+        total_items=job.total_items,
+        processed_items=job.processed_items,
+        succeeded_items=job.succeeded_items,
+        failed_items=job.failed_items,
+        progress_percent=progress,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        cancel_requested=job.cancel_requested,
+        pause_requested=job.pause_requested,
+    )
+
+
+@router.post("/{org_id}/bulk-dlq-actions/{job_id}/cancel", status_code=status.HTTP_200_OK)
+async def cancel_bulk_dlq_job(
+    org_id: int,
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    Request cancellation of a bulk DLQ action job.
+
+    Args:
+        org_id: Organization ID
+        job_id: Bulk job ID
+
+    Returns:
+        Updated job status
+    """
+    from app.db.models import BulkDLQJob
+
+    result = await db.execute(
+        select(BulkDLQJob).where(
+            BulkDLQJob.id == job_id,
+            BulkDLQJob.org_id == org_id
+        )
+    )
+    job = result.scalar_one_or_none()
+
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bulk job not found"
+        )
+
+    if job.status in ["completed", "failed", "cancelled"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot cancel job with status '{job.status}'"
+        )
+
+    job.cancel_requested = True
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    logger.info(
+        f"Requested cancellation of bulk job {job_id}",
+        extra={"org_id": org_id, "job_id": job_id}
+    )
+
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "cancel_requested": job.cancel_requested,
+        "message": "Cancellation requested; job will stop processing remaining items"
+    }
+
+
+@router.post("/{org_id}/bulk-dlq-actions/{job_id}/pause", status_code=status.HTTP_200_OK)
+async def pause_bulk_dlq_job(
+    org_id: int,
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    Request pause of a bulk DLQ action job.
+
+    Args:
+        org_id: Organization ID
+        job_id: Bulk job ID
+
+    Returns:
+        Updated job status
+    """
+    from app.db.models import BulkDLQJob
+
+    result = await db.execute(
+        select(BulkDLQJob).where(
+            BulkDLQJob.id == job_id,
+            BulkDLQJob.org_id == org_id
+        )
+    )
+    job = result.scalar_one_or_none()
+
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bulk job not found"
+        )
+
+    if job.status not in ["pending", "running"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot pause job with status '{job.status}'"
+        )
+
+    job.pause_requested = True
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    logger.info(
+        f"Requested pause of bulk job {job_id}",
+        extra={"org_id": org_id, "job_id": job_id}
+    )
+
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "pause_requested": job.pause_requested,
+        "message": "Pause requested; job will pause after completing current item"
+    }
+
+
+@router.get("/{org_id}/bulk-dlq-actions", response_model=list[BulkDLQJobStatusResponse])
+async def list_bulk_dlq_jobs(
+    org_id: int,
+    action: str | None = Query(None),
+    status_filter: str | None = Query(None, alias="status"),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    _perm: None = Depends(require_permission("webhooks.manage", org_id_param="org_id")),
+):
+    """
+    List bulk DLQ action jobs with optional filtering.
+
+    Args:
+        org_id: Organization ID
+        action: Filter by action type (replay, delete, export)
+        status_filter: Filter by status (pending, running, completed, failed, cancelled)
+        limit: Maximum number of jobs to return
+        offset: Offset for pagination
+
+    Returns:
+        List of bulk jobs with status
+    """
+    from app.db.models import BulkDLQJob
+    from sqlalchemy import and_, or_
+
+    query = select(BulkDLQJob).where(BulkDLQJob.org_id == org_id)
+
+    if action:
+        query = query.where(BulkDLQJob.action == action)
+
+    if status_filter:
+        query = query.where(BulkDLQJob.status == status_filter)
+
+    query = query.order_by(BulkDLQJob.created_at.desc()).offset(offset).limit(limit)
+
+    result = await db.execute(query)
+    jobs = result.scalars().all()
+
+    responses = []
+    for job in jobs:
+        progress = 0.0
+        if job.total_items > 0:
+            progress = (job.processed_items / job.total_items) * 100
+
+        responses.append(BulkDLQJobStatusResponse(
+            job_id=job.id,
+            org_id=job.org_id,
+            action=job.action,
+            status=job.status,
+            total_items=job.total_items,
+            processed_items=job.processed_items,
+            succeeded_items=job.succeeded_items,
+            failed_items=job.failed_items,
+            progress_percent=progress,
+            created_at=job.created_at,
+            started_at=job.started_at,
+            finished_at=job.finished_at,
+            cancel_requested=job.cancel_requested,
+            pause_requested=job.pause_requested,
+        ))
+
+    return responses
